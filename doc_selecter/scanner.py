@@ -23,6 +23,7 @@ from .atomic_move import FileIdentity
 from .plan_hash import path_is_within
 from .rules import (
     CATEGORIES,
+    PRIVATE_CATEGORY,
     EXCLUDED_DIR,
     EXCLUDED_HIDDEN,
     EXCLUDED_LEAF_DIR,
@@ -41,6 +42,7 @@ from .rules import (
     is_package_dir,
     is_sensitive_dir,
     is_sensitive_name,
+    is_sensitive_relative_path,
     is_temp_download,
     normalize_extension,
 )
@@ -315,9 +317,20 @@ def scan_scope(
             path = os.path.join(abs_dir, name)
             # 在 stat/范围判定之前保护敏感名称（包括读取失败）。
             if is_sensitive_name(name) or is_sensitive_dir(name):
-                _exclude(result, rel_path=rel_path, code=EXCLUDED_SENSITIVE,
-                         basis="疑似敏感项", sensitive=True)
-                continue
+                # 名字像私人资料的普通文件交给分类，归入「私密文件」；其余仍只计数。
+                private_file = False
+                if is_sensitive_name(name) and not name.startswith(".") and not is_temp_download(name):
+                    # 只用目录项自带的类型判断（不额外读属性）；拿不到就按敏感项计数。
+                    try:
+                        private_file = bool(entry.is_file(follow_symlinks=False))
+                    except (OSError, AttributeError):
+                        private_file = False
+                if private_file:
+                    pass
+                else:
+                    _exclude(result, rel_path=rel_path, code=EXCLUDED_SENSITIVE,
+                             basis="疑似敏感项", sensitive=True)
+                    continue
             if os.name == 'nt':
                 from .windows.paths import unsupported_name
                 if unsupported_name(name):
@@ -327,6 +340,11 @@ def scan_scope(
             try:
                 st = entry.stat(follow_symlinks=False)
             except OSError as exc:
+                if is_sensitive_name(name):
+                    # 私密文件读不到属性时按疑似敏感项计数，名字不进失败清单。
+                    _exclude(result, rel_path=rel_path, code=EXCLUDED_SENSITIVE,
+                             basis="疑似敏感项", sensitive=True)
+                    continue
                 result.metadata_failures.append((rel_path, type(exc).__name__))
                 key = type(exc).__name__
                 result.metadata_failure_counts[key] = result.metadata_failure_counts.get(key, 0) + 1
@@ -482,8 +500,9 @@ def _check_changes(downloads_dir: str, result: ScanResult, *,
                         scope_dirs=result.selected_scope, recursive=result.recursive,
                         detect_changes=False, cancel_event=cancel_event)
     before, after = _observed_paths(result), _observed_paths(second)
-    result.added_during_scan = sorted(after - before)
-    result.removed_during_scan = sorted(before - after)
+    # 和以前一样，私密名字不进变化清单（移动前仍会逐个核对身份）。
+    result.added_during_scan = sorted(p for p in after - before if not is_sensitive_relative_path(p))
+    result.removed_during_scan = sorted(p for p in before - after if not is_sensitive_relative_path(p))
     result.scan_issues.extend(second.scan_issues)
 
 
@@ -587,7 +606,9 @@ def _count_files(root: str, *, max_depth: int, target_parent_name: str = "下载
 class CollectedFiles(dict):
     """保留 dict 接口，同时传递部分覆盖与读取问题。"""
     def __init__(self, scan):
-        super().__init__((e.rel_path, e.identity) for e in scan.included if e.identity)
+        # 新文件提醒只报普通文件；「私密文件」的名字不进提醒文本。
+        super().__init__((e.rel_path, e.identity) for e in scan.included
+                         if e.identity and e.classification.category != PRIVATE_CATEGORY)
         self.scan_issues = list(scan.scan_issues)
         self.scan_issues.extend(ScanIssue(p, code, code) for p, code in scan.metadata_failures)
         self.temp_files = [e.rel_path for e in scan.excluded if e.code == EXCLUDED_UNFINISHED]

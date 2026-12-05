@@ -7,6 +7,10 @@
     疑似敏感 → 元数据读取失败 → 符号链接 → 隐藏项 → 文件夹
       → 未完成下载或临时项 → 其他特殊类型
       → 安装包 → 文档资料 → 图片截图 → 音视频 → 压缩包 → 代码与数据 → 待确认
+
+新规则下，名字疑似私密的**普通文件**不再留在原处，而是归入「私密文件」；
+疑似私密的目录、链接、隐藏项和未完成下载仍按原样排除。``legacy=True``
+保留旧计划核验时的原判定。
 """
 
 from __future__ import annotations
@@ -17,7 +21,8 @@ import stat as statmod
 from urllib.parse import unquote
 from dataclasses import dataclass
 
-# --- 七类（顺序固定，参与 plan_hash 的 category_selection 排序） ---------------
+# --- 类别（顺序固定，参与 plan_hash 的 category_selection 排序） ---------------
+PRIVATE_CATEGORY = "私密文件"
 CATEGORIES: tuple[str, ...] = (
     "安装包",
     "文档资料",
@@ -25,8 +30,11 @@ CATEGORIES: tuple[str, ...] = (
     "音视频",
     "压缩包",
     "代码与数据",
+    PRIVATE_CATEGORY,
     "待确认",
 )
+# 新增「私密文件」之前的七类；旧配置和旧计划仍按它核验。
+LEGACY_CATEGORIES: tuple[str, ...] = tuple(c for c in CATEGORIES if c != PRIVATE_CATEGORY)
 UNCLASSIFIED = "待确认"
 
 # --- 扩展名规则表（固定裁定见 docs/MVP方案.md §3） ----------------------------
@@ -125,6 +133,10 @@ SENSITIVE_TERMS = (
     "个税", "纳税", "征信", "签名", "签章", "合同", "协议", "保密", "私密",
     "隐私", "凭证", "密钥", "秘钥", "密码", "口令", "令牌", "助记词", "恢复码",
 )
+# 新规则：「token」两侧都紧贴中文时多半是用量、计费之类的说法，不当作凭证；
+# 另补支付宝等导出的「交易明细」。旧计划核验仍用上面的原词表。
+_NEW_TERMS = tuple(t for t in SENSITIVE_TERMS if t != "token") + ("交易明细", "账户明细")
+_CJK_CHAR = re.compile(r"[\u3400-\u9fff\uf900-\ufaff]")
 
 # 附加模式是本轮明确的新边界，历史元数据只记录其语义。
 _PRIVATE_WORD = re.compile(
@@ -360,7 +372,7 @@ CATEGORY_SUBFOLDERS = {
     "文档资料": ("学校课程", "PDF", "Word", "Excel", "PPT", "Markdown", "其他文档"),
     "安装包": ("Mac 安装包（dmg pkg）", "Windows 安装包（exe msi）", "手机安装包（apk）", "其他安装包"),
     "压缩包": ("ZIP", "RAR 和 7Z", "其他压缩包"),
-    "代码与数据": (), "待确认": (),
+    "代码与数据": (), PRIVATE_CATEGORY: (), "待确认": (),
 }
 
 
@@ -414,24 +426,45 @@ def classification_basis(name: str, category: str, ext: str, *, top_level: bool 
     return f"扩展名 {ext} → {sub or category}"
 
 
-def is_sensitive_name(name: str, *, legacy: bool = False) -> bool:
-    """保守的敏感性名称筛查（只看名称/扩展名，绝不读取内容）。"""
+def is_sensitive_name(name: str, *, legacy: bool = False, private_rules: bool = True) -> bool:
+    """保守的敏感性名称筛查（只看名称/扩展名，绝不读取内容）。
+
+    ``private_rules=False`` 复现加入「私密文件」之前（finer-subfolders r2 及更早）的词表，供旧计划核验。
+    """
     decoded = decoded_filename(name) if not legacy else name
-    if decoded != name and is_sensitive_name(decoded, legacy=True):
+    if decoded != name and is_sensitive_name(decoded, legacy=True, private_rules=private_rules):
         return True
     low = name.lower()
     if any(low.endswith(suffix) for suffix in SENSITIVE_SUFFIXES):
         return True
     if re.search(r"(?:^|\.)env(?:$|[._-])", low):
         return True
-    return bool(any(term in low for term in SENSITIVE_TERMS)
+    if legacy or not private_rules:
+        term_hit = any(term in low for term in SENSITIVE_TERMS)
+    else:
+        term_hit = any(term in low for term in _NEW_TERMS) or any(
+            not (_CJK_CHAR.match(name[m.start() - 1:m.start()] or "x")
+                 and _CJK_CHAR.match(name[m.end():m.end() + 1] or "x"))
+            for m in re.finditer("token", low))
+    return bool(term_hit
                 or _PRIVATE_WORD.search(name) or _EMAIL.search(name)
                 or _PRIVATE_NUMBER.search(name if legacy else _WECHAT_TIMESTAMP.sub("", name, count=1)))
+
+
+def is_private_file_path(rel_path: str) -> bool:
+    """「私密文件」操作的相对路径：只有文件名本身像私人资料，父目录段都不敏感。"""
+    parent, _, leaf = rel_path.rpartition("/")
+    return (bool(leaf) and not leaf.startswith(".") and is_sensitive_name(leaf)
+            and not is_sensitive_relative_path(parent))
 
 
 def is_sensitive_relative_path(rel_path: str, *, legacy: bool = False) -> bool:
     """只筛查相对文件名和父目录段；不检查下载根之外的系统路径。"""
     return any(is_sensitive_dir(part, legacy=legacy) for part in rel_path.split("/") if part)
+
+
+_PRIVATE_CATEGORY_TOKEN = re.compile(
+    r"(?<![\u3400-\u9fffA-Za-z0-9_])" + PRIVATE_CATEGORY + r"(?![\u3400-\u9fffA-Za-z0-9_])")
 
 
 def redact_private_text(text: str, *, roots: tuple[str, ...] = ()) -> str:
@@ -448,6 +481,8 @@ def redact_private_text(text: str, *, roots: tuple[str, ...] = ()) -> str:
                 # 只豁免完整锚点；同名前缀的兄弟路径不属于可信根。
                 probe = re.sub(re.escape(root) + r"(?=$|[/\s'\"`<>{}\[\](),:;!?])",
                                "[ROOT]", probe)
+        # 「私密文件」是本工具自己的类别名，单独出现时不算私密内容。
+        probe = _PRIVATE_CATEGORY_TOKEN.sub("", probe)
         # OS 错误常把路径包在引号/括号中；不能让这些标点掩盖 .cer/.env 等后缀。
         parts = re.split(r"[/\s'\"`<>{}\[\](),:;!?]+", probe)
         private = is_sensitive_name(probe) or any(is_sensitive_dir(p) for p in parts)
@@ -461,7 +496,7 @@ def is_unfinished(name: str) -> bool:
     return normalize_extension(name) in UNFINISHED_SUFFIXES
 
 
-def classify_entry(name: str, st_mode: int, *, excluded_names: frozenset[str] = frozenset(), legacy: bool = False, top_level: bool = True) -> Classification:
+def classify_entry(name: str, st_mode: int, *, excluded_names: frozenset[str] = frozenset(), legacy: bool = False, top_level: bool = True, private_rules: bool = True) -> Classification:
     """按互斥优先级判定一个顶层条目。
 
     ``st_mode`` 来自 ``lstat``（不跟随符号链接）。
@@ -478,8 +513,14 @@ def classify_entry(name: str, st_mode: int, *, excluded_names: frozenset[str] = 
             basis=basis, exclusion_code=code,
         )
 
-    # 1) 疑似敏感（最高优先级；只记数量，不保留名称）
-    if is_sensitive_name(name, legacy=legacy):
+    # 1) 疑似敏感（最高优先级）。新规则下普通文件归入「私密文件」，其余仍只计数。
+    if is_sensitive_name(name, legacy=legacy, private_rules=private_rules):
+        if (not legacy and private_rules and is_regular and not is_hidden and not is_unfinished(name)
+                and not is_temp_download(name)):
+            return Classification(
+                name=name, status="included", category=PRIVATE_CATEGORY, extension=ext,
+                basis="名字像私人资料（证件、协议、账单、密码等）→ 私密文件",
+            )
         return excluded(EXCLUDED_SENSITIVE, "名称或扩展名命中疑似敏感规则（保守筛查，未读取内容）")
     # 2) 符号链接
     if is_link:

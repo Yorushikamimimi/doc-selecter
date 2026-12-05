@@ -898,3 +898,63 @@ def execution_summary(result: ExecutionResult) -> str:
         mark = {"moved": "✓", "skipped": "→", "failed": "✗"}.get(item["outcome"], "?")
         lines.append(f"  {mark} {item['op_id']} {item['reason_code']} {item['reason']}")
     return "\n".join(lines)
+
+
+# --- 同名冲突时的内容比对（只读；不移动、不删除） -----------------------------
+# 只在目标已存在、未覆盖之后调用，把「同名已存在」细分成「完全重复」。
+import stat as _stat_mod
+
+# 超过这个大小就不比了（避免界面卡住），结果按「不确定」处理。
+MAX_COMPARE_BYTES = 512 * 1024 * 1024
+_CHUNK = 1024 * 1024
+
+
+def _open_regular(path: str) -> int | None:
+    flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_BINARY", 0)
+    try:
+        fd = os.open(path, flags)
+    except OSError:
+        return None
+    try:
+        if not _stat_mod.S_ISREG(os.fstat(fd).st_mode):
+            os.close(fd)
+            return None
+    except OSError:
+        os.close(fd)
+        return None
+    return fd
+
+
+def identical_files(a: str, b: str, *, limit: int = MAX_COMPARE_BYTES) -> bool | None:
+    """True＝逐字节相同；False＝不同；None＝无法判断（不是普通文件、读不到或太大）。"""
+    try:
+        sa, sb = os.lstat(a), os.lstat(b)
+    except OSError:
+        return None
+    if not (_stat_mod.S_ISREG(sa.st_mode) and _stat_mod.S_ISREG(sb.st_mode)):
+        return None
+    if (sa.st_dev, sa.st_ino) == (sb.st_dev, sb.st_ino):
+        return None
+    if sa.st_size != sb.st_size:
+        return False
+    if sa.st_size > limit:
+        return None
+    fa = _open_regular(a)
+    if fa is None:
+        return None
+    fb = _open_regular(b)
+    if fb is None:
+        os.close(fa)
+        return None
+    try:
+        while True:
+            ca, cb = os.read(fa, _CHUNK), os.read(fb, _CHUNK)
+            if ca != cb:
+                return False
+            if not ca:
+                return True
+    except OSError:
+        return None
+    finally:
+        os.close(fa)
+        os.close(fb)

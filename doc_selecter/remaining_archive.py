@@ -17,7 +17,7 @@ from .atomic_move import FileIdentity, DirectoryIdentityChanged
 from .directory_archive import chains, identity, nfc, open_checked, raw_guard
 from .gui_source import selected_settings
 from .plan_hash import compute_plan_hash, new_plan_id, project_identity
-from .rules import (CATEGORIES, classify_entry, is_code_project_dir,
+from .rules import (CATEGORIES, LEGACY_CATEGORIES, classify_entry, is_code_project_dir,
                     is_package_dir, is_sensitive_relative_path, is_temp_download)
 from .scanner import normalize_scope
 
@@ -228,7 +228,7 @@ def build_remaining_plan(settings, *, selection=None, scope_dirs=None, recursive
     plan = {'schema_version': 4, 'plan_type': 'remaining_archive', 'plan_id': batch,
         'created_at': time.strftime('%Y-%m-%dT%H:%M:%S%z'), 'rules_version': RULES_VERSION,
         'plan_hash_alg': HASH_ALG, 'downloads_dir': settings.canonical_downloads_dir,
-        'target_root': settings.canonical_target_root, 'category_selection': list(CATEGORIES),
+        'target_root': settings.canonical_target_root, 'category_selection': list(LEGACY_CATEGORIES),
         'recursive': recursive, 'selected_scope': discovery.selected_scope,
         'scan_scope': discovery.scan_scope, 'remaining_candidates': discovery.candidates,
         'remaining_selection': sorted(selected), 'operations': files, 'directory_operations': dirs,
@@ -272,7 +272,7 @@ def validate_structure(settings, plan):
         refuse('归档递归授权不一致')
     if any(s and not authorized(s, scopes, plan['recursive']) for s in actual):
         refuse('归档实际范围超出明确授权')
-    if plan.get('category_selection') != list(CATEGORIES):
+    if plan.get('category_selection') not in (list(CATEGORIES), list(LEGACY_CATEGORIES)):
         refuse('归档类别字段非法；不复用分类勾选授权')
     candidates = plan.get('remaining_candidates')
     selected = plan.get('remaining_selection')

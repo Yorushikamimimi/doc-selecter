@@ -117,9 +117,10 @@ class ArchiveTests(SandboxTestCase):
         self.sandbox.add_dir('group/empty')
         p=self.plan();self.assertEqual([o['rel_path'] for o in p['directory_operations']],['group/deep'])
         result=self.execute(p);self.assertEqual(result.archived_dirs,1)
-        for name in ('.hidden','hold.tmp','private.txt','empty'): self.assertExists(self.sandbox.downloads/'group'/name)
+        for name in ('.hidden','hold.tmp','empty'): self.assertExists(self.sandbox.downloads/'group'/name)
+        # 名字像私人资料的文件归入「私密文件」并保留相对层级。
+        self.assertExists(self.sandbox.downloads/'下载分类/私密文件/group/private.txt')
         self.assertExists(self.sandbox.downloads/'unselected/report.pdf')
-        self.assertNotIn('private.txt',self.sandbox.plan_file(p['plan_id']).read_text())
         undo_plan(self.sandbox.settings,p['plan_id'],confirm=True)
 
     def test_only_deep_selected_does_not_archive_transit_ancestors(self):

@@ -27,7 +27,7 @@ from .plan_hash import (
     sorted_selection,
     verify_plan_hash,
 )
-from .rules import (CATEGORIES, EXCLUDED_SENSITIVE, EXCLUSION_LABELS,
+from .rules import (CATEGORIES, EXCLUDED_SENSITIVE, EXCLUSION_LABELS, PRIVATE_CATEGORY, is_private_file_path,
                     document_subcategory, file_subfolder, classify_entry, is_sensitive_relative_path,
                     redact_private_text)
 from .scanner import ScanResult, scan_scope
@@ -111,8 +111,13 @@ def build_plan(
             recursive=recursive,
         )
 
+    # 「私密文件」只放行文件名本身，父目录段照常筛查。
+    private_paths = [e.rel_path for e in scan.included
+                     if e.classification.category == PRIVATE_CATEGORY and is_private_file_path(e.rel_path)]
     visible_paths = (list(scan.selected_scope) + list(scan.scan_scope)
-                     + [e.rel_path for e in scan.included + scan.excluded]
+                     + [e.rel_path for e in scan.included if e.rel_path not in private_paths]
+                     + [e.rel_path.rpartition("/")[0] for e in scan.included if e.rel_path in private_paths]
+                     + [e.rel_path for e in scan.excluded]
                      + [p for p, _ in scan.metadata_failures]
                      + [issue.rel_path for issue in scan.scan_issues]
                      + list(scan.added_during_scan) + list(scan.removed_during_scan))
@@ -260,7 +265,13 @@ def assert_new_move_admissible(settings: Settings, plan: dict[str, Any], *, stru
             if not isinstance(path, str) or not path.startswith(root + "/"):
                 raise PlanError("计划路径超出当前配置根；不允许路径改写或符号链接，请重新生成预览并确认。")
             relatives.append(relative(path[len(root) + 1:]))
-        if any(is_sensitive_relative_path(rel) for rel in relatives):
+        if category == PRIVATE_CATEGORY:
+            # 目标固定为 私密文件/<相对路径>（下方核对），这里只核文件名以外的各段。
+            private_ok = is_private_file_path(rel_path) and all(
+                rel in (rel_path, PRIVATE_CATEGORY + "/" + rel_path) for rel in relatives)
+            if not private_ok:
+                raise MoveAdmissionRefused("计划含当前筛查规则应跳过的项，请重新生成预览并确认。")
+        elif any(is_sensitive_relative_path(rel) for rel in relatives):
             raise MoveAdmissionRefused("计划含当前筛查规则应跳过的项，请重新生成预览并确认。")
         classification = classify_entry(name, stat.S_IFREG, top_level=not rel_dir)
         expected_subcategory = file_subfolder(name, category) if not rel_dir else None
@@ -401,7 +412,7 @@ def assert_plan_format_supported(plan: dict[str, Any]) -> None:
     """计划格式版本必须与当前实现兼容（旧格式明确拒绝，不静默改语义）。"""
     version = plan.get("schema_version")
     from .remaining_archive import RULES_VERSION as REMAINING_RULES, LEGACY_RULES_VERSION as OLD_REMAINING_RULES
-    supported = {2: {"milestone4-privacy-r11", "milestone5-document-subcategories-r1"}, 3: {RULES_VERSION, "milestone6-finer-subfolders-r1", "milestone5-empty-dir-archive-r1"}, 4: {REMAINING_RULES, OLD_REMAINING_RULES}}
+    supported = {2: {"milestone4-privacy-r11", "milestone5-document-subcategories-r1"}, 3: {RULES_VERSION, "milestone6-finer-subfolders-r2", "milestone6-finer-subfolders-r1", "milestone5-empty-dir-archive-r1"}, 4: {REMAINING_RULES, OLD_REMAINING_RULES}}
     if version not in supported or plan.get("rules_version") not in supported[version]:
         raise PlanError(
             f"计划格式版本不兼容（计划 v{version}，当前需要 v{PLAN_SCHEMA_VERSION}）："

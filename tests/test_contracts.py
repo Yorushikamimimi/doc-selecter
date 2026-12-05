@@ -190,33 +190,36 @@ class ReadOnlyPreviewTests(SandboxTestCase):
 
 
 class SensitivePrivacyTests(SandboxTestCase):
-    def test_sensitive_name_never_persisted(self) -> None:
+    def test_private_files_move_to_private_folder_and_undo(self) -> None:
+        # 2026-12-05 Tian 定：私密文件挪进「私密文件」，名字只存本机记录，撤销照常。
         secret = "id_rsa"
         self.sandbox.add_file(secret, b"-----BEGIN OPENSSH PRIVATE KEY-----")
         self.sandbox.add_file("api_token_backup.txt", b"token=abcdef")
         self.sandbox.add_file("normal.pdf", b"FINE")
+        self.sandbox.add_file(".env", b"HIDDEN")
         plan = self.sandbox.make_plan()
+        private = {op["rel_path"]: op for op in plan["operations"] if op["category"] == "私密文件"}
+        self.assertEqual(set(private), {secret, "api_token_backup.txt"})
+        for op in private.values():
+            self.assertNotIn("subfolder", op)
+            self.assertTrue(op["dest"].endswith("/下载分类/私密文件/" + op["rel_path"]))
+        self.assertEqual(plan["excluded"]["疑似敏感项"], {"count": 1, "names": None})
         result = execute_plan(self.sandbox.settings, plan["plan_id"], plan["plan_hash"])
+        self.assertEqual(result.moved, 3)
+        self.assertExists(self.sandbox.downloads / "下载分类/私密文件" / secret)
+        self.assertExists(self.sandbox.downloads / ".env")
         undo_plan(self.sandbox.settings, plan["plan_id"], confirm=True)
-
-        blob = ""
-        for path in sorted(self.sandbox.state.rglob("*")):
-            if path.is_file():
-                blob += path.read_text(encoding="utf-8", errors="replace")
-        for name in (secret, "api_token_backup.txt"):
-            self.assertNotIn(name, blob, f"疑似敏感项名称不得落盘：{name}")
-        # 只保留数量
-        self.assertEqual(plan["excluded"]["疑似敏感项"], {"count": 2, "names": None})
         self.assertExists(self.sandbox.downloads / secret)
+        self.assertEqual((self.sandbox.downloads / secret).read_bytes(), b"-----BEGIN OPENSSH PRIVATE KEY-----")
 
-    def test_secret_file_untouched_by_execution(self) -> None:
-        secret = self.sandbox.add_file("password.txt", b"hunter2")
+    def test_hidden_secret_file_untouched_by_execution(self) -> None:
+        secret = self.sandbox.add_file(".password.txt", b"hunter2")
         before = (secret.read_bytes(), os.lstat(secret).st_mtime_ns, os.lstat(secret).st_ino)
         self.sandbox.add_file("a.pdf", b"A")
         plan = self.sandbox.make_plan()
         execute_plan(self.sandbox.settings, plan["plan_id"], plan["plan_hash"])
         after = (secret.read_bytes(), os.lstat(secret).st_mtime_ns, os.lstat(secret).st_ino)
-        self.assertEqual(before, after, "疑似敏感文件必须完全未被触碰")
+        self.assertEqual(before, after, "隐藏的疑似敏感文件必须完全未被触碰")
 
 
 class JournalDurabilityTests(SandboxTestCase):

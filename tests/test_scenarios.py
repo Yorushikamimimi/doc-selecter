@@ -284,30 +284,31 @@ class ExclusionTests(SandboxTestCase):
 
         plan = self.sandbox.make_plan()
 
-        self.assertEqual(plan["counts"]["included"], 1)
-        self.assertEqual(plan["operations"][0]["source"].endswith("target.pdf"), True)
-        self.assertEqual(plan["excluded"]["疑似敏感项"], {"count": 1, "names": None})
+        # id_rsa 归入「私密文件」；链接、隐藏、未完成仍排除。
+        self.assertEqual(plan["counts"]["included"], 2)
+        self.assertEqual({op["category"] for op in plan["operations"]}, {"文档资料", "私密文件"})
+        self.assertEqual(plan["excluded"]["疑似敏感项"], {"count": 0, "names": None})
         self.assertEqual(plan["excluded"]["符号链接"], ["link.pdf"])
         self.assertEqual(plan["excluded"]["隐藏项"], [".hidden.txt"])
         self.assertEqual(plan["excluded"]["未完成下载或临时项"], ["partial.crdownload"])
 
         result = execute_plan(self.sandbox.settings, plan["plan_id"], plan["plan_hash"])
-        self.assertEqual(result.moved, 1)
+        self.assertEqual(result.moved, 2)
         self.assertExists(self.sandbox.downloads / "link.pdf")
         self.assertExists(self.sandbox.downloads / ".hidden.txt")
         self.assertExists(self.sandbox.downloads / "partial.crdownload")
-        self.assertExists(self.sandbox.downloads / "id_rsa")
-        moved = Path(plan["operations"][0]["dest"])
+        self.assertExists(self.sandbox.downloads / "下载分类/私密文件/id_rsa")
+        moved = Path(next(op["dest"] for op in plan["operations"] if op["category"] == "文档资料"))
         self.assertFileContent(moved, b"REAL-TARGET")
         self.assertTrue(os.path.islink(self.sandbox.downloads / "link.pdf"))
         self.assertEqual(os.readlink(self.sandbox.downloads / "link.pdf"), "target.pdf")
 
-        # 敏感名称绝不落盘
+        # 私密文件的名字只写进本机状态目录（2026-12-05 Tian 同意）；隐藏、未完成项仍不落盘。
         blob = ""
         for path in sorted(self.sandbox.state.rglob("*")):
             if path.is_file():
                 blob += path.read_text(encoding="utf-8", errors="replace")
-        self.assertNotIn("id_rsa", blob, "疑似敏感项名称不得出现在任何状态文件中")
+        self.assertIn("私密文件/id_rsa", blob)
 
 
 class ConfirmationTests(SandboxTestCase):

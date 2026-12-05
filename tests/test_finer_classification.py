@@ -101,10 +101,12 @@ class FinerClassificationTests(SandboxTestCase):
         for name in names: self.sandbox.add_file(name)
         self.sandbox.add_file(quote('私密')+'/样例.pdf')
         plan = build_plan(self.sandbox.settings, recursive=True, scope_dirs=[quote('私密')]).plan
-        self.assertFalse(plan['operations'])
-        self.assertGreaterEqual(plan['counts']['sensitive_skipped'], 3)
+        # 编码后的私密名字同样识别为私密文件；编码的敏感目录仍整体跳过、不落盘。
+        self.assertEqual(sorted(op['rel_path'] for op in plan['operations']), sorted(names))
+        self.assertTrue(all(op['category'] == '私密文件' for op in plan['operations']))
+        self.assertGreaterEqual(plan['counts']['sensitive_skipped'], 1)
         serialized = json.dumps(plan, ensure_ascii=False)
-        for name in names+[quote('私密')]: self.assertNotIn(name, serialized)
+        self.assertNotIn(quote('私密'), serialized)
 
     def test_preview_reads_no_file_body_or_exif(self):
         for name in ('IMG_1.heic','课设.pdf','安装.dmg','包.zip'):

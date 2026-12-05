@@ -194,11 +194,15 @@ class PrivacyScanTests(PrivacyFixture):
             self.assertEqual(_count_files(str(self.sandbox.downloads), max_depth=8), 1)
             self.assertEqual(set(collect_files(str(self.sandbox.downloads), target_parent_name='下载分类',
                                               scope_dirs=['A'], recursive=True)), {'A/说明.pdf'})
-        self.assertEqual(top.sensitive_count, 6)
-        self.assertEqual(scan.sensitive_count, 8)
+        # 名字像私人资料的普通文件归入「私密文件」；敏感目录仍不读取、不进入、只计数。
+        self.assertEqual(top.sensitive_count, 3)
+        self.assertEqual(scan.sensitive_count, 4)
+        self.assertEqual({e.rel_path for e in top.included if e.classification.category == '私密文件'},
+                         {'合同.pdf', '简历.pdf', 'sample.cer'})
+        self.assertIn('A/合同.pdf', {e.rel_path for e in scan.included if e.classification.category == '私密文件'})
         self.assertEqual([f.rel_path for f in folders], ['A'])
-        for name in names + ['合同.pdf']:
-            self.assertFalse(any(n == name for n, _ in metadata), (name, metadata))
+        for name in names[3:] + ['medical-items']:
+            self.assertFalse(any(n == name and kind == 'stat' for n, kind in metadata), (name, metadata))
             self.assertFalse(any(name in p.split(os.sep) for p in visits), (name, visits))
         self.assertEqual(scan.sensitive_names, [])
         self.assertNotIn('private-files', repr(scan))
@@ -233,9 +237,10 @@ class PrivacyScanTests(PrivacyFixture):
         plan = build_plan(self.sandbox.settings, scan=scan).plan
         write_plan(self.sandbox.settings, plan)
         blob = self.sandbox.plan_file(plan['plan_id']).read_text() + repr(scan) + repr(failed_scan)
-        for name in names + ['passport-new.pdf']:
+        # 私密文件的名字可以写进本机计划；敏感目录名和扫描中新增／消失的私密名仍不落盘。
+        for name in names[3:] + ['medical-items']:
             self.assertNotIn(name, blob)
-        self.assertNotIn('合同.pdf', blob)
+        self.assertNotIn('合同.pdf denied', blob)
         self.assertEqual(scan.added_during_scan, [])
         self.assertEqual(scan.removed_during_scan, [])
 
@@ -246,7 +251,7 @@ class PrivacyScanTests(PrivacyFixture):
         class Entry:
             def __init__(self, e): self.e = e; self.name = e.name
             def stat(self, **kwargs):
-                if self.name == '合同.pdf': raise AssertionError('sensitive stat called')
+                # 私密文件现在会读属性；读失败时仍只计数，名字不进失败清单。
                 raise OSError('sample-简历.pdf')
         class Entries:
             def __init__(self, p): self.inner = real_scandir(p)

@@ -9,6 +9,6 @@
 """
 
 __version__ = "0.2.0"
-RULES_VERSION = "milestone6-finer-subfolders-r2"
+RULES_VERSION = "milestone7-private-folder-r1"
 
 __all__ = ["__version__", "RULES_VERSION"]

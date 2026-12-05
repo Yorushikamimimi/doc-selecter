@@ -28,8 +28,9 @@ from .plan_hash import normalize_path
 from .planner import (PlanError, assert_new_move_admissible, build_plan, list_plans,
                       load_verified_plan, plan_path, public_plan_view, write_confirmation, write_plan)
 from .remaining_archive import build_remaining_plan, discover_remaining
-from .rules import CATEGORY_SUBFOLDERS, decoded_filename, CATEGORIES, document_subcategory, normalize_extension, redact_private_text
-from .scanner import list_selectable_folders, normalize_scope
+from .executor import identical_files
+from .rules import CATEGORY_SUBFOLDERS, PRIVATE_CATEGORY, decoded_filename, CATEGORIES, document_subcategory, normalize_extension, redact_private_text
+from .scanner import list_selectable_folders, normalize_scope, scan_scope
 from .snapshot import fold_verified_journals, read_snapshot
 from .undo import undo_plan
 from .watcher import NewFileWatcher
@@ -106,6 +107,10 @@ class Controller:
         self._remaining_selection = []
         self._remaining_revision = 0
         self._preview_conflicts = set()
+        self._dup_cache = {}
+        # 首页：打开时和点「完成」后显示；只是视图，不改变撤销所依据的计划。
+        self.home = False
+        self.home_counts = None
         self._running_row = None
         self._can_open = False
         self._past_refs = {}
@@ -219,8 +224,34 @@ class Controller:
                 self.phase = 'selected'
             if restored:
                 self._refresh_history()
+                self._scan_home_counts()
             else:
                 self._preview()
+                with self._lock:
+                    self.home_counts = dict((self.plan or {}).get('category_totals', {}).get('counts', {}))
+            with self._lock:
+                self.home = True
+        return self._start('scanning', operation)
+
+    def _scan_home_counts(self):
+        """首页数字：按当前范围只读扫描一次，只记各类数量。"""
+        with self._lock:
+            settings = self.settings
+            scope = list(self.scope); recursive = bool(self.include_subfolders and self.scope)
+        scan = scan_scope(settings.downloads_dir, target_parent_name=settings.target_parent_name,
+                          scope_dirs=scope, recursive=recursive)
+        with self._lock:
+            self.home_counts = {c: scan.category_counts.get(c, 0) for c in CATEGORIES}
+
+    def go_home(self):
+        """整理结果看完后回到首页；撤销仍按原来的计划判断。"""
+        with self._lock:
+            self._require_idle(); self._require_source()
+            self.filter = None
+        def operation():
+            self._scan_home_counts()
+            with self._lock:
+                self.home = True
         return self._start('scanning', operation)
 
     def _context(self):
@@ -258,6 +289,9 @@ class Controller:
                                'description': '有读取失败或扫描变化，请查看详情并重新生成预览。'}
 
     def preview(self):
+        with self._lock:
+            self._require_idle()
+            self.home = False
         return self._start('scanning', self._preview)
 
     def set_categories(self, values):
@@ -266,6 +300,7 @@ class Controller:
             if not isinstance(values, list) or any(v not in CATEGORIES for v in values) or len(set(values)) != len(values):
                 raise RequestRefused('类别选择无效。')
             self.categories = [c for c in CATEGORIES if c in values]
+            self.home = False
             self._invalidate()
             return self._start('scanning', self._preview)
 
@@ -296,6 +331,7 @@ class Controller:
             # Keep explicitly selected roots; traversal ancestors never become authorization.
             self.scope = sorted(scope) if enabled else []
             self.include_subfolders = enabled
+            self.home = False
             self._invalidate()
             return self._start('scanning', self._preview)
 
@@ -422,6 +458,7 @@ class Controller:
             version = self.session.active[-1].parent if self.session.active else None
             if confirmed is not True or token != self._token(version) or not self._undo_allowed():
                 raise RequestRefused('撤销条件已变化，请重新查看并确认；需要时先恢复检查。')
+            self.home = False
             return self._start('undoing', lambda: self._return(version))
 
     def return_to(self, version, token, confirmed=False):
@@ -430,6 +467,7 @@ class Controller:
             if type(version) is not int or confirmed is not True or token != self._token(version):
                 raise RequestRefused('操作记录已变化，请重新查看并确认。')
             self.session.batches_after(version)
+            self.home = False
             return self._start('undoing', lambda: self._return(version))
 
     def _return(self, version):
@@ -480,6 +518,7 @@ class Controller:
     def recover_check(self, token, version=None):
         with self._lock:
             self._require_idle()
+            self.home = False
             if token != self._token(version):
                 raise RequestRefused('记录已变化，请重新查看后检查。')
             if version is None:
@@ -536,6 +575,21 @@ class Controller:
                 skipped_results = [r for r in results if r.get('outcome') == 'skipped']
                 if skipped_results and all(r.get('reason_code') == 'DEST_EXISTS' or '目标已存在' in r.get('reason', '') for r in skipped_results):
                     desc = f'{skipped} 个同名文件已存在，没有覆盖，原文件留在原处。'
+                ops = {op.get('op_id'): op for op in self.plan.get('operations', [])}
+                private_moved = sum(1 for k, v in history['execution'].items()
+                                    if (v.get('result') or {}).get('outcome') == 'moved'
+                                    and ops.get(k, {}).get('category') == PRIVATE_CATEGORY)
+                dups = sum(1 for k, v in history['execution'].items()
+                           if (v.get('result') or {}).get('reason_code') == 'DEST_EXISTS' and self._duplicate(ops.get(k)))
+                parts = []
+                if private_moved:
+                    parts.append(f'其中 {private_moved} 个私密文件放进了「{PRIVATE_CATEGORY}」。')
+                if dups:
+                    parts.append(f'{dups} 个和已有文件完全一样，留在原处，可以删掉。')
+                if skipped - dups > 0:
+                    parts.append(f'{skipped - dups} 个同名文件已存在，没有覆盖，原文件留在原处。')
+                if parts:
+                    desc = ''.join(parts)
                 title = f'已整理 {moved} 个文件'
                 if self.plan.get('plan_type') == 'remaining_archive':
                     title = f'已归档 {moved} 个文件、{counts.get("archived_dirs", 0)} 个原本空目录'
@@ -670,9 +724,26 @@ class Controller:
                 raise RequestRefused('目标目录不存在或是链接，未打开。')
             return self.settings.target_root
 
+    def _duplicate(self, op):
+        """同名冲突时比一次内容并缓存；True＝完全重复，False＝内容不同，None＝不确定。"""
+        if not op:
+            return None
+        src, dst = op.get('source'), op.get('dest')
+        try:
+            a, b = os.lstat(src), os.lstat(dst)
+        except (OSError, TypeError):
+            return None
+        key = (src, dst, a.st_ino, a.st_size, a.st_mtime_ns, b.st_ino, b.st_size, b.st_mtime_ns)
+        if key not in self._dup_cache:
+            if len(self._dup_cache) > 2048:
+                self._dup_cache.clear()
+            self._dup_cache[key] = identical_files(src, dst)
+        return self._dup_cache[key]
+
     def _rows(self, plan, history, settings=None):
         if plan is None:
             return []
+        raw_ops = {op.get('op_id'): op for op in plan.get('operations', [])}
         settings = settings or self.settings
         public = public_plan_view(plan, settings)
         snap = {e['op_id']: e for e in (history.get('snapshot') or {}).get('entries', [])
@@ -684,7 +755,7 @@ class Controller:
             op_id = op['op_id']; result = history.get('execution', {}).get(op_id, {}).get('result') or {}
             outcome = result.get('outcome')
             undo = snap.get(op_id, {}).get('undo_state')
-            state, label = '', ''
+            state, label, dup = '', '', None
             reason = self._public(result.get('reason', ''))
             if undo == 'restored':
                 state, label = 'back', '已放回'
@@ -695,7 +766,11 @@ class Controller:
             elif outcome == 'skipped':
                 state, label = 'sk', '已跳过'
                 if '目标已存在' in reason or result.get('reason_code') == 'DEST_EXISTS':
-                    label += ' · 同名已存在'; reason = '同名文件已存在，未覆盖'
+                    dup = self._duplicate(raw_ops.get(op_id))
+                    if dup:
+                        label = '完全重复 · 未移动'; reason = '和目标文件夹里的同名文件逐字节相同，这一份可以删掉'
+                    else:
+                        label += ' · 同名已存在'; reason = '同名文件已存在，未覆盖'
                 else:
                     label += ' · ' + reason
             elif outcome:
@@ -703,9 +778,14 @@ class Controller:
             elif self.busy and self._running_row == op_id:
                 state, label = 'run', '正在放回' if self.phase == 'undoing' else '整理中'
             elif plan is self.plan and op_id in self._preview_conflicts and self.preview_ready:
-                state, label = 'hint', '会跳过 · 同名已存在'
+                dup = self._duplicate(raw_ops.get(op_id))
+                state, label = 'hint', '会跳过 · 完全重复' if dup else '会跳过 · 同名已存在'
+            private = op.get('category') == PRIVATE_CATEGORY
             name = op.get('rel_path') or os.path.basename(op['source'])
             display_name = os.path.join(os.path.dirname(name), decoded_filename(os.path.basename(name)))
+            if private:
+                # 私密文件的名字只在本机记录里；界面上不显示。
+                name = display_name = '私密文件（名字不显示）'
             hints = []
             duplicate = re.fullmatch(r"(.+) \([0-9]+\)(\.[^/]+)", os.path.basename(name))
             if duplicate:
@@ -719,12 +799,16 @@ class Controller:
                 days = (int(preview_time) - mtime // 1_000_000_000) // 86_400
                 if days >= 30:
                     hints.append({'kind': 'old_installer', 'text': f'放了 {days} 天，可能已经装过'})
-            if display_name != name:
+            if private:
+                hints = []
+            elif display_name != name:
                 hints.append({'kind': 'encoded', 'text': '名字是网页编码，这里显示成中文；文件本身的名字不变'})
             rows.append({'id': op_id, 'name': name, 'display_name': display_name, 'hints': hints,
                 'subfolder': op.get('subfolder', op.get('document_subcategory')), 'category': op.get('category', '原本空目录'),
                 'source': self._public(op['source']), 'destination': self._public(op['dest']),
-                'to': self._public(os.path.dirname(os.path.relpath(op['dest'], settings.downloads_dir))),
+                'to': (settings.target_parent_name + '/' + PRIVATE_CATEGORY) if private
+                      else self._public(os.path.dirname(os.path.relpath(op['dest'], settings.downloads_dir))),
+                'private': private, 'duplicate': bool(dup),
                 'size': size_text(op.get('identity', {}).get('size_bytes', 0)),
                 'format': document_subcategory(normalize_extension(name)) or normalize_extension(name).lstrip('.').upper() or '?',
                 'basis': self._public(op.get('classification_basis', '原本空目录')),
@@ -847,7 +931,15 @@ class Controller:
             collisions = len(self._preview_conflicts) if self.preview_ready else sum(r['state'] == 'sk' for r in rows)
             can_organize = self.preview_ready and not self.history['consumed'] and bool(rows) and not self.busy
             version = self.session.active[-1].parent if self.session.active else None
-            return copy.deepcopy({'phase': self.phase, 'busy': self.busy, 'selected': self.selected,
+            last_run = None
+            if self.plan and self.history.get('consumed') and self.plan.get('plan_type') != 'remaining_archive':
+                at = self._plan_time(self.plan)
+                last_run = {'at': (datetime.datetime.fromtimestamp(at).strftime('%-m 月 %-d 日 %H:%M') if at else ''),
+                            'moved': (self.history['state'].get('counts') or {}).get('moved', 0),
+                            'needs_review': self.phase in {'needs_review', 'error'},
+                            'undone': self.phase == 'undone'}
+            return copy.deepcopy({'phase': self.phase, 'home': self.home and self.selected,
+                'home_counts': self.home_counts, 'last_run': last_run, 'busy': self.busy, 'selected': self.selected,
                 'revision': self._revision, 'folder': self._public(os.path.basename(self.settings.downloads_dir)) if self.selected else '',
                 'categories': count_rows, 'category_subfolders': CATEGORY_SUBFOLDERS,
                 'hint_count': sum(bool(r['hints']) for r in rows), 'filter': self.filter, 'rows': shown,

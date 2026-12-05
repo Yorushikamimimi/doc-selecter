@@ -14,7 +14,7 @@ API_METHODS = (
     'get_state', 'preview', 'set_categories', 'set_filter', 'set_subfolders',
     'organize', 'undo', 'get_details', 'get_history', 'return_to', 'recover_check',
     'settings_set', 'check_new_files', 'remaining_discover', 'remaining_select',
-    'remaining_preview', 'remaining_cancel', 'remaining_organize',
+    'remaining_preview', 'remaining_cancel', 'remaining_organize', 'go_home',
 )
 RESOURCES = ('index.html', 'app.css', 'app.js')
 

@@ -37,7 +37,7 @@ class SmallFixTests(SandboxTestCase):
     def test_r2_recursive_rehashed_basis_tamper_rejected(self):
         self.sandbox.add_file('资料/IMG_1234.heic')
         plan = planner.build_plan(self.sandbox.settings, recursive=True, scope_dirs=['资料']).plan
-        self.assertEqual(plan['rules_version'], 'milestone6-finer-subfolders-r2')
+        self.assertEqual(plan['rules_version'], 'milestone7-private-folder-r1')
         plan['operations'][0]['classification_basis'] = '名字是 IMG_ + 数字，格式 HEIC → 手机照片'
         plan['plan_hash'] = compute_plan_hash(plan)
         with self.assertRaises(planner.PlanError):

@@ -17,6 +17,7 @@ from doc_selecter.plan_hash import compute_plan_hash
 from doc_selecter.planner import PlanError, build_plan, confirmation_path, write_confirmation, write_plan
 from doc_selecter.snapshot import read_snapshot
 from doc_selecter.undo import undo_plan
+from doc_selecter.rules import CATEGORIES
 
 
 NAME = 'report' + chr(92) + '2026.pdf'
@@ -128,9 +129,9 @@ class BackslashBatchTests(BatchFixture):
     def test_backslash_does_not_hide_sensitive_name(self):
         name = 'report' + chr(92) + '合同.pdf'
         private = self.sandbox.add_file(name, b'ARTIFICIAL PRIVATE')
-        plan = build_plan(self.settings).plan
+        # 名字带「合同」的文件现在归入「私密文件」；这里不勾选该类，只验证篡改仍被拒。
+        plan = build_plan(self.settings, category_selection=[c for c in CATEGORIES if c != '私密文件']).plan
         self.assert_batch_names(plan)
-        self.assertEqual(plan['counts']['sensitive_skipped'], 1)
         op = plan['operations'][0]
         op.update(rel_path=name, source=str(private),
                   dest=self.settings.dest_for(op['category'], name))

@@ -24,7 +24,7 @@ from dataclasses import dataclass, field
 from typing import Any
 
 from . import RULES_VERSION
-from .rules import CATEGORIES
+from .rules import CATEGORIES, LEGACY_CATEGORIES
 
 TEST_ROOT_ENV = "DOCSELECTER_TEST_ROOT"
 
@@ -240,8 +240,8 @@ def _validate_common(cfg: dict[str, Any]) -> None:
             "move_primitive 只允许 \"rename_excl\"：不提供退回覆盖式 rename 的配置项"
         )
     categories = cfg.get("categories")
-    if categories is not None and tuple(categories) != CATEGORIES:
-        raise ConfigError(f"categories 必须恰好是固定的七类：{list(CATEGORIES)}")
+    if categories is not None and tuple(categories) not in (CATEGORIES, LEGACY_CATEGORIES):
+        raise ConfigError(f"categories 必须恰好是固定的类别：{list(CATEGORIES)}")
 
 
 def load_settings(
