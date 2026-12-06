@@ -477,6 +477,14 @@ def _execute_locked(
                     raise DirectoryIdentityChanged(str(exc)) from exc
             _, src_fd, source_name = _precheck_source(operation, downloads_dir)
             src_dev = fd_identity(src_fd)[0]
+            if operation.get("duplicate") is True:
+                # 预览后原来那份可能被改动或删掉：执行前再比一次，不再相同就跳过。
+                rel_path = str(operation["rel_path"])
+                rel_dir, _, name = rel_path.rpartition("/")
+                original = settings.dest_for(str(operation["category"]), name, rel_dir,
+                                             subfolder=operation.get("subfolder"))
+                if identical_files(str(operation["source"]), original) is not True:
+                    raise SourceChangedError(f"已不再和「整理到」里的同名文件完全相同：{operation['source']}")
             # 在创建父目录之前核对每一层已有身份。
             dest_parent = os.path.dirname(str(operation["dest"]))
             label = directory_identity_key(os.path.relpath(dest_parent, target_root).replace(os.sep, "/"))

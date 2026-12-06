@@ -103,7 +103,8 @@ class HomeAndResultTests(SandboxTestCase):
         page = json.dumps([v, c.get_details()], ensure_ascii=False)
         self.assertNotIn('身份证正面_样例', page)
 
-    def test_same_name_identical_content_is_labelled_duplicate(self):
+    def test_identical_same_name_moves_into_duplicate_folder_and_undo_restores(self):
+        # 2026-12-06 Tian 确认：完全重复的也整理，放进「下载分类/重复文件」，不删除。
         self.sandbox.add_file('下载分类/文档资料/PDF/录用通知.pdf', b'SAME')
         self.sandbox.add_file('下载分类/文档资料/PDF/说明.pdf', b'OLD')
         self.sandbox.add_file('录用通知.pdf', b'SAME')
@@ -111,13 +112,90 @@ class HomeAndResultTests(SandboxTestCase):
         c = self.controller(); c.select_source(str(self.sandbox.downloads)); c.wait_idle()
         c.preview(); v = c.wait_idle()
         rows = {r['name']: r for r in v['rows']}
-        self.assertEqual(rows['录用通知.pdf']['label'], '会跳过 · 完全重复')
+        self.assertEqual(rows['录用通知.pdf']['label'], '完全重复')
+        self.assertEqual(rows['录用通知.pdf']['to'], '下载分类/重复文件')
         self.assertEqual(rows['说明.pdf']['label'], '会跳过 · 同名已存在')
+        self.assertEqual(v['duplicates'], {'selected': True, 'count': 1})
+        self.assertEqual(v['categories']['文档资料']['count'], 1)
+        c.organize(v['plan_hash'], True); v = c.wait_idle()
+        self.assertEqual(v['phase'], 'done', v['error'])
+        rows = {r['name']: r for r in v['rows']}
+        self.assertTrue(rows['录用通知.pdf']['duplicate']); self.assertEqual(rows['录用通知.pdf']['label'], '已移动 · 完全重复')
+        self.assertFalse(rows['说明.pdf']['duplicate'])
+        self.assertIn('重复文件', v['banner']['description'])
+        self.assertEqual(v['categories']['文档资料']['count'], 0)
+        d = self.sandbox.downloads
+        self.assertFalse((d / '录用通知.pdf').exists())
+        self.assertEqual((d / '下载分类/重复文件/录用通知.pdf').read_bytes(), b'SAME')
+        self.assertEqual((d / '下载分类/文档资料/PDF/录用通知.pdf').read_bytes(), b'SAME')
+        self.assertEqual((d / '说明.pdf').read_bytes(), b'NEW')
+        c.undo(v['undo_token'], True); v = c.wait_idle()
+        self.assertEqual(v['phase'], 'undone', v['error'])
+        self.assertEqual((d / '录用通知.pdf').read_bytes(), b'SAME')
+
+    def test_unchecking_duplicates_keeps_old_skip_behaviour(self):
+        self.sandbox.add_file('下载分类/文档资料/PDF/录用通知.pdf', b'SAME')
+        self.sandbox.add_file('录用通知.pdf', b'SAME')
+        c = self.controller(); c.select_source(str(self.sandbox.downloads)); c.wait_idle()
+        c.set_duplicates(False); v = c.wait_idle()
+        self.assertEqual(v['duplicates'], {'selected': False, 'count': 0})
+        rows = {r['name']: r for r in v['rows']}
+        self.assertEqual(rows['录用通知.pdf']['label'], '会跳过 · 完全重复')
         c.organize(v['plan_hash'], True); v = c.wait_idle()
         rows = {r['name']: r for r in v['rows']}
-        self.assertTrue(rows['录用通知.pdf']['duplicate']); self.assertEqual(rows['录用通知.pdf']['label'], '完全重复 · 未移动')
-        self.assertFalse(rows['说明.pdf']['duplicate'])
+        self.assertEqual(rows['录用通知.pdf']['label'], '完全重复 · 未移动')
         self.assertIn('完全一样', v['banner']['description'])
-        # 只比较、不删除：两份都还在。
-        self.assertEqual((self.sandbox.downloads / '录用通知.pdf').read_bytes(), b'SAME')
-        self.assertTrue(os.path.isfile(self.sandbox.downloads / '下载分类/文档资料/PDF/录用通知.pdf'))
+        self.assertTrue((self.sandbox.downloads / '录用通知.pdf').is_file())
+        self.assertFalse((self.sandbox.downloads / '下载分类/重复文件').exists())
+
+    def test_original_changed_after_preview_is_skipped_not_moved(self):
+        original = self.sandbox.add_file('下载分类/文档资料/PDF/录用通知.pdf', b'SAME')
+        self.sandbox.add_file('录用通知.pdf', b'SAME')
+        c = self.controller(); c.select_source(str(self.sandbox.downloads)); c.wait_idle()
+        c.preview(); v = c.wait_idle()
+        self.assertEqual(v['duplicates']['count'], 1)
+        original.write_bytes(b'DIFF')
+        c.organize(v['plan_hash'], True); v = c.wait_idle()
+        self.assertTrue((self.sandbox.downloads / '录用通知.pdf').is_file())
+        self.assertFalse((self.sandbox.downloads / '下载分类/重复文件/录用通知.pdf').exists())
+
+    def test_private_identical_files_stay_out_of_duplicate_folder(self):
+        self.sandbox.add_file('下载分类/私密文件/身份证正面.HEIC', b'P')
+        self.sandbox.add_file('身份证正面.HEIC', b'P')
+        c = self.controller(); c.select_source(str(self.sandbox.downloads)); c.wait_idle()
+        c.preview(); v = c.wait_idle()
+        self.assertEqual(v['duplicates']['count'], 0)
+        self.assertFalse(any(op.get('duplicate') for op in c.plan['operations']))
+
+    def test_tampered_duplicate_flag_is_refused(self):
+        from doc_selecter.planner import MoveAdmissionRefused, assert_new_move_admissible
+        self.sandbox.add_file('身份证正面.HEIC', b'P')
+        c = self.controller(); c.select_source(str(self.sandbox.downloads)); c.wait_idle()
+        c.preview(); c.wait_idle()
+        plan = json.loads(json.dumps(c.plan))
+        op = plan['operations'][0]; op['duplicate'] = True
+        op['dest'] = plan['target_root'] + '/重复文件/' + op['rel_path']
+        with self.assertRaises(MoveAdmissionRefused):
+            assert_new_move_admissible(self.sandbox.settings, plan, structural=False)
+
+    def test_token_between_chinese_is_organized_through_scanner_and_plan(self):
+        # 2026-12-06 真实反馈：扫描时文件名还会过文件夹规则，那里也得放过紧贴中文的 token。
+        self.sandbox.add_file('示例Token用量对比图-v2.png', b'IMG')
+        self.sandbox.add_file('github-token.txt', b'T')
+        c = self.controller(); c.select_source(str(self.sandbox.downloads)); v = c.wait_idle()
+        self.assertEqual(v['home_counts']['图片截图'], 1)
+        c.preview(); v = c.wait_idle()
+        rows = {r['name']: r for r in v['rows']}
+        self.assertEqual(rows['示例Token用量对比图-v2.png']['to'], '下载分类/图片截图/其他图片')
+        self.assertEqual(sum(r['private'] for r in v['rows']), 1)
+        c.organize(v['plan_hash'], True); v = c.wait_idle()
+        self.assertEqual(v['phase'], 'done', v['error'])
+        self.assertTrue((self.sandbox.downloads / '下载分类/图片截图/其他图片/示例Token用量对比图-v2.png').is_file())
+
+    def test_home_button_from_preview_returns_home_without_moving(self):
+        self.sandbox.add_file('人工.pdf', b'A')
+        c = self.controller(); c.select_source(str(self.sandbox.downloads)); c.wait_idle()
+        c.preview(); v = c.wait_idle(); self.assertEqual(v['phase'], 'preview')
+        c.go_home(); v = c.wait_idle()
+        self.assertTrue(v['home']); self.assertEqual(v['home_counts']['文档资料'], 1)
+        self.assertTrue((self.sandbox.downloads / '人工.pdf').is_file())

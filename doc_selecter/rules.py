@@ -23,6 +23,8 @@ from dataclasses import dataclass
 
 # --- 类别（顺序固定，参与 plan_hash 的 category_selection 排序） ---------------
 PRIVATE_CATEGORY = "私密文件"
+#: 和「整理到」里同名文件逐字节相同的文件放这里（2026-12-06 Tian 确认），不是分类，不参与类别勾选。
+DUPLICATE_DIR = "重复文件"
 CATEGORIES: tuple[str, ...] = (
     "安装包",
     "文档资料",
@@ -280,7 +282,10 @@ def is_sensitive_dir(name: str, *, legacy: bool = False) -> bool:
         return True
     if low in (".ssh", ".gnupg", ".aws", ".kube"):
         return True
-    return any(term in low for term in SENSITIVE_DIR_TERMS)
+    if legacy:
+        return any(term in low for term in SENSITIVE_DIR_TERMS)
+    # 和文件规则一致：扫描时文件名也会过这一关，紧贴中文的 token 不算敏感（2026-12-06）。
+    return any(term in low for term in SENSITIVE_DIR_TERMS if term != "token") or _bare_token(name)
 
 
 def is_temp_download(name: str) -> bool:
@@ -426,6 +431,15 @@ def classification_basis(name: str, category: str, ext: str, *, top_level: bool 
     return f"扩展名 {ext} → {sub or category}"
 
 
+def _bare_token(name: str) -> bool:
+    """名字里有没有不是两侧都紧贴中文的「token」（紧贴中文的多半是用量、计费）。"""
+    low = name.lower()
+    return any(
+        not (_CJK_CHAR.match(name[m.start() - 1:m.start()] or "x")
+             and _CJK_CHAR.match(name[m.end():m.end() + 1] or "x"))
+        for m in re.finditer("token", low))
+
+
 def is_sensitive_name(name: str, *, legacy: bool = False, private_rules: bool = True) -> bool:
     """保守的敏感性名称筛查（只看名称/扩展名，绝不读取内容）。
 
@@ -442,10 +456,7 @@ def is_sensitive_name(name: str, *, legacy: bool = False, private_rules: bool = 
     if legacy or not private_rules:
         term_hit = any(term in low for term in SENSITIVE_TERMS)
     else:
-        term_hit = any(term in low for term in _NEW_TERMS) or any(
-            not (_CJK_CHAR.match(name[m.start() - 1:m.start()] or "x")
-                 and _CJK_CHAR.match(name[m.end():m.end() + 1] or "x"))
-            for m in re.finditer("token", low))
+        term_hit = any(term in low for term in _NEW_TERMS) or _bare_token(name)
     return bool(term_hit
                 or _PRIVATE_WORD.search(name) or _EMAIL.search(name)
                 or _PRIVATE_NUMBER.search(name if legacy else _WECHAT_TIMESTAMP.sub("", name, count=1)))
@@ -563,3 +574,10 @@ def rules_table() -> dict[str, list[str]]:
     for cat in table:
         table[cat].sort()
     return table
+
+
+def dest_relative(category: str, subfolder: str | None, rel_path: str, *, duplicate: bool = False) -> str:
+    """操作在目标根下的相对去向：``类别/[子类/]相对路径``；完全重复为 ``重复文件/相对路径``。"""
+    if duplicate:
+        return DUPLICATE_DIR + "/" + rel_path
+    return category + "/" + (subfolder + "/" if subfolder else "") + rel_path

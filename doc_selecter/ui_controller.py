@@ -29,7 +29,7 @@ from .planner import (PlanError, assert_new_move_admissible, build_plan, list_pl
                       load_verified_plan, plan_path, public_plan_view, write_confirmation, write_plan)
 from .remaining_archive import build_remaining_plan, discover_remaining
 from .executor import identical_files
-from .rules import CATEGORY_SUBFOLDERS, PRIVATE_CATEGORY, decoded_filename, CATEGORIES, document_subcategory, normalize_extension, redact_private_text
+from .rules import CATEGORY_SUBFOLDERS, DUPLICATE_DIR, PRIVATE_CATEGORY, decoded_filename, CATEGORIES, document_subcategory, normalize_extension, redact_private_text
 from .scanner import list_selectable_folders, normalize_scope, scan_scope
 from .snapshot import fold_verified_journals, read_snapshot
 from .undo import undo_plan
@@ -108,6 +108,7 @@ class Controller:
         self._remaining_revision = 0
         self._preview_conflicts = set()
         self._dup_cache = {}
+        self.duplicates = True
         # 首页：打开时和点「完成」后显示；只是视图，不改变撤销所依据的计划。
         self.home = False
         self.home_counts = None
@@ -266,7 +267,8 @@ class Controller:
             self.watcher.reset(keep_reported=True)
             settings = self.settings
             options = dict(category_selection=list(self.categories), scope_dirs=list(self.scope),
-                           recursive=bool(self.include_subfolders and self.scope), archive_emptied_dirs=self.archive)
+                           recursive=bool(self.include_subfolders and self.scope), archive_emptied_dirs=self.archive,
+                           duplicates=self.duplicates)
         assert_downloads_exists(settings)
         plan = build_plan(settings, **options).plan
         with self._lock:
@@ -304,10 +306,21 @@ class Controller:
             self._invalidate()
             return self._start('scanning', self._preview)
 
+    def set_duplicates(self, enabled):
+        """侧栏「重复文件」勾选：关掉后完全重复的文件和以前一样留在原处。"""
+        with self._lock:
+            self._require_idle(); self._require_source()
+            if not isinstance(enabled, bool):
+                raise RequestRefused('重复文件选择无效。')
+            self.duplicates = enabled
+            self.home = False
+            self._invalidate()
+            return self._start('scanning', self._preview)
+
     def set_filter(self, category=None):
         with self._lock:
             self._require_idle()
-            if category is not None and category not in (*CATEGORIES, 'hints'):
+            if category is not None and category not in (*CATEGORIES, DUPLICATE_DIR, 'hints'):
                 raise RequestRefused('类别无效。')
             self.filter = None if category == 'hints' and self.filter == 'hints' else category
             return self.get_state()
@@ -371,7 +384,8 @@ class Controller:
                 and plan['downloads_dir'] == normalize_path(self.settings.downloads_dir)
                 and plan['target_root'] == normalize_path(self.settings.target_root)
                 and plan['category_selection'] == self.categories
-                and plan.get('archive', {}).get('enabled', False) == self.archive):
+                and plan.get('archive', {}).get('enabled', False) == self.archive
+                and (self.duplicates or not any(op.get('duplicate') for op in plan.get('operations', [])))):
             raise RequestRefused('范围、类别或设置已变化，请重新预览。')
         assert_new_move_admissible(self.settings, plan)
         saved = load_verified_plan(self.settings, plan['plan_id'], for_new_move=True)
@@ -581,9 +595,13 @@ class Controller:
                                     and ops.get(k, {}).get('category') == PRIVATE_CATEGORY)
                 dups = sum(1 for k, v in history['execution'].items()
                            if (v.get('result') or {}).get('reason_code') == 'DEST_EXISTS' and self._duplicate(ops.get(k)))
+                dups_moved = sum(1 for k, v in history['execution'].items()
+                                 if (v.get('result') or {}).get('outcome') == 'moved' and ops.get(k, {}).get('duplicate'))
                 parts = []
                 if private_moved:
                     parts.append(f'其中 {private_moved} 个私密文件放进了「{PRIVATE_CATEGORY}」。')
+                if dups_moved:
+                    parts.append(f'{dups_moved} 个和已有文件完全一样的放进了「{DUPLICATE_DIR}」，确认不要可以直接删。')
                 if dups:
                     parts.append(f'{dups} 个和已有文件完全一样，留在原处，可以删掉。')
                 if skipped - dups > 0:
@@ -763,6 +781,8 @@ class Controller:
                 state, label = 'warn', '还原受阻 · 请检查'
             elif outcome in {'moved', 'archived'}:
                 state, label = 'ok', '已移动' if outcome == 'moved' else '已归档'
+                if raw_ops.get(op_id, {}).get('duplicate'):
+                    label, dup = '已移动 · 完全重复', True
             elif outcome == 'skipped':
                 state, label = 'sk', '已跳过'
                 if '目标已存在' in reason or result.get('reason_code') == 'DEST_EXISTS':
@@ -780,6 +800,8 @@ class Controller:
             elif plan is self.plan and op_id in self._preview_conflicts and self.preview_ready:
                 dup = self._duplicate(raw_ops.get(op_id))
                 state, label = 'hint', '会跳过 · 完全重复' if dup else '会跳过 · 同名已存在'
+            elif raw_ops.get(op_id, {}).get('duplicate') and plan is self.plan and self.preview_ready:
+                state, label, dup = 'dup', '完全重复', True
             private = op.get('category') == PRIVATE_CATEGORY
             name = op.get('rel_path') or os.path.basename(op['source'])
             display_name = os.path.join(os.path.dirname(name), decoded_filename(os.path.basename(name)))
@@ -922,10 +944,14 @@ class Controller:
     def get_state(self):
         with self._lock:
             rows = self._rows(self.plan, self.history)
-            shown = [r for r in rows if self.filter is None or (bool(r['hints']) if self.filter == 'hints' else r['category'] == self.filter)]
+            shown = [r for r in rows if self.filter is None or (
+                bool(r['hints']) if self.filter == 'hints' else r['duplicate'] if self.filter == DUPLICATE_DIR
+                else r['category'] == self.filter and not r['duplicate'])]
+            dup_rows = [r for r in rows if r['duplicate'] and r['state'] in ('dup', 'ok')]
             counts = (self.plan or {}).get('category_totals', {}).get('counts', {})
             done = self.phase == 'done'
-            count_rows = {c: {'count': sum(r['category'] == c and r['state'] == 'ok' for r in rows) if done else counts.get(c, 0),
+            count_rows = {c: {'count': sum(r['category'] == c and r['state'] == 'ok' and not r['duplicate'] for r in rows) if done
+                              else counts.get(c, 0) - sum(r['category'] == c for r in dup_rows),
                              'skipped': sum(r['category'] == c and r['state'] == 'sk' for r in rows) if done else 0,
                              'selected': c in self.categories, 'will_skip': sum(r['category'] == c and r['state'] == 'hint' for r in rows)} for c in CATEGORIES}
             collisions = len(self._preview_conflicts) if self.preview_ready else sum(r['state'] == 'sk' for r in rows)
@@ -942,6 +968,7 @@ class Controller:
                 'home_counts': self.home_counts, 'last_run': last_run, 'busy': self.busy, 'selected': self.selected,
                 'revision': self._revision, 'folder': self._public(os.path.basename(self.settings.downloads_dir)) if self.selected else '',
                 'categories': count_rows, 'category_subfolders': CATEGORY_SUBFOLDERS,
+                'duplicates': {'selected': self.duplicates, 'count': len(dup_rows)},
                 'hint_count': sum(bool(r['hints']) for r in rows), 'filter': self.filter, 'rows': shown,
                 'moved_count': sum(r['state'] == 'ok' for r in rows), 'total': sum(counts.values()), 'selected_count': len(rows), 'movable_count': len(rows) - collisions,
                 'skipped_count': collisions, 'excluded_count': (self.plan or {}).get('counts', {}).get('excluded', 0), 'plan_hash': (self.plan or {}).get('plan_hash'),

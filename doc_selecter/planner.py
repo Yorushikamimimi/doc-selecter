@@ -27,7 +27,7 @@ from .plan_hash import (
     sorted_selection,
     verify_plan_hash,
 )
-from .rules import (CATEGORIES, EXCLUDED_SENSITIVE, EXCLUSION_LABELS, PRIVATE_CATEGORY, is_private_file_path,
+from .rules import (CATEGORIES, EXCLUDED_SENSITIVE, dest_relative, DUPLICATE_DIR, EXCLUSION_LABELS, PRIVATE_CATEGORY, is_private_file_path,
                     document_subcategory, file_subfolder, classify_entry, is_sensitive_relative_path,
                     redact_private_text)
 from .scanner import ScanResult, scan_scope
@@ -85,6 +85,7 @@ def build_plan(
     plan_id: str | None = None,
     now: float | None = None,
     archive_emptied_dirs: bool = False,
+    duplicates: bool = True,
 ) -> PlanBuild:
     """只读扫描并构造计划（不写盘）。
 
@@ -150,6 +151,13 @@ def build_plan(
         }
         if subcategory is not None:
             operation["subfolder"] = subcategory
+        # 目标已有逐字节相同的同名文件 → 改放「重复文件」，不覆盖、不删除。私密文件不参与。
+        if duplicates and category != PRIVATE_CATEGORY and os.path.lexists(operation["dest"]):
+            from .executor import identical_files
+            if identical_files(operation["source"], operation["dest"]) is True:
+                operation["duplicate"] = True
+                operation["dest"] = unicodedata.normalize("NFC", os.path.join(
+                    settings.target_root, *dest_relative(category, None, entry.rel_path, duplicate=True).split("/")))
         operations.append(
             operation
         )
@@ -281,10 +289,10 @@ def assert_new_move_admissible(settings: Settings, plan: dict[str, Any], *, stru
                 or (expected_subcategory is None and "subfolder" in op)
                 or "document_subcategory" in op):
             raise MoveAdmissionRefused("计划子类、名称、扩展名或依据与当前规则不一致，请重新生成预览并确认。")
-        expected_dest = target + "/" + category + "/"
-        if expected_subcategory:
-            expected_dest += expected_subcategory + "/"
-        expected_dest += rel_path
+        duplicate = op.get("duplicate", False)
+        if duplicate not in (False, True) or (duplicate and category == PRIVATE_CATEGORY):
+            raise MoveAdmissionRefused("计划的完全重复标记非法，请重新生成预览并确认。")
+        expected_dest = target + "/" + dest_relative(category, expected_subcategory, rel_path, duplicate=duplicate)
         if (op["source"] != unicodedata.normalize("NFC", anchor + "/" + rel_path)
                 or op["dest"] != unicodedata.normalize("NFC", expected_dest)):
             raise PlanError("计划路径与相对层级不一致；不允许路径改写或符号链接，请重新生成预览并确认。")
@@ -582,8 +590,10 @@ def verify_plan_binding(settings: Settings, plan: dict[str, Any]) -> None:
             actual_subcategory = expected_document_subcategory(normalize_extension(name))
             if actual_subcategory != subcategory:
                 raise PlanError(f"{op_id}: 文档子类与扩展名不一致，请重新生成预览并确认。")
+        duplicate = operation.get("duplicate") is True
         expected_dest = normalize_path(
-            settings.dest_for(category, name, rel_dir, subcategory)
+            os.path.join(settings.target_root, *dest_relative(category, None, rel_path, duplicate=True).split("/"))
+            if duplicate else settings.dest_for(category, name, rel_dir, subcategory)
         )
         if dest != expected_dest:
             raise PlanError(
@@ -592,8 +602,9 @@ def verify_plan_binding(settings: Settings, plan: dict[str, Any]) -> None:
             )
         raw_source = os.path.join(anchor, *rel_path.split("/"))
         raw_subcategory = operation.get("subfolder", operation.get("document_subcategory"))
-        raw_dest_parts = [anchor, settings.target_parent_name, *category.split("/")]
-        if raw_subcategory and category == "文档资料" and not rel_dir:
+        raw_dest_parts = [anchor, settings.target_parent_name,
+                          *(DUPLICATE_DIR if duplicate else category).split("/")]
+        if raw_subcategory and category == "文档资料" and not rel_dir and not duplicate:
             raw_dest_parts.append(str(raw_subcategory))
         raw_dest = os.path.join(
             *raw_dest_parts,
@@ -667,7 +678,8 @@ def capture_dir_identities(
             out["source_dirs"][rel] = _dir_identity(abs_dir)
         category = str(operation.get("category"))
         subcategory = operation.get("subfolder", operation.get("document_subcategory"))
-        base_label = f"{category}/{subcategory}" if subcategory else category
+        base_label = (DUPLICATE_DIR if operation.get("duplicate") is True
+                      else f"{category}/{subcategory}" if subcategory else category)
         label = f"{base_label}/{rel_dir}" if rel_dir else base_label
         for rel in source_chain(label)[1:]:
             out["dest_dirs"][rel] = _dir_identity(

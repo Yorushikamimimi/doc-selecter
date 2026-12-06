@@ -15,6 +15,7 @@ API_METHODS = (
     'organize', 'undo', 'get_details', 'get_history', 'return_to', 'recover_check',
     'settings_set', 'check_new_files', 'remaining_discover', 'remaining_select',
     'remaining_preview', 'remaining_cancel', 'remaining_organize', 'go_home',
+    'set_duplicates',
 )
 RESOURCES = ('index.html', 'app.css', 'app.js')
 

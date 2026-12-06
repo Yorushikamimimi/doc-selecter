@@ -17,7 +17,8 @@ from .atomic_move import (AtomicMover, DestinationExists, DirectoryIdentityChang
 from .journal import Journal, JournalCorrupted, JournalWriteFailed, make_event
 from .plan_hash import V3_HASH_ALG
 from .rules import (CATEGORIES, document_subcategory, file_subfolder, normalize_extension,
-                    is_sensitive_relative_path, is_code_project_dir, classify_entry)
+                    is_sensitive_relative_path, is_code_project_dir, classify_entry,
+                    PRIVATE_CATEGORY, dest_relative)
 
 LAYOUT_VERSION = 'empty-dir-slots-v1'
 RISK_NOTICE = '请暂停下载和其他写入；检查与移动之间新增的内容仍可能随目录移动，发现异常将停止并保留记录。'
@@ -215,7 +216,9 @@ def validate_structure(settings, plan):
         if category not in plan['category_selection']: _error('文件类别不在授权集合')
         expected_sub = (document_subcategory(normalize_extension(name)) if category == '文档资料' and not parent else None) if legacy else (file_subfolder(name, category) if not parent else None)
         if expected_sub != sub or (not legacy and ('document_subcategory' in op or (expected_sub is None and 'subfolder' in op))) or (legacy and 'subfolder' in op): _error('当前规则缺少有效子类绑定')
-        dest_rel = category+'/'+(sub+'/' if sub else '')+rel
+        duplicate = op.get('duplicate', False)
+        if duplicate not in (False, True) or (duplicate and (plan.get('rules_version') != RULES_VERSION or category == PRIVATE_CATEGORY)): _error('完全重复标记非法')
+        dest_rel = dest_relative(category, sub, rel, duplicate=duplicate)
         if op.get('source') != plan['downloads_dir']+'/'+rel or op.get('dest') != plan['target_root']+'/'+dest_rel:
             _error('固定文件目标被改写；不允许链接替代去向')
         expected_source.update(chains(parent))

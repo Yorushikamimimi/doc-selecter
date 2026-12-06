@@ -228,6 +228,11 @@ def project_operation(operation: Mapping[str, Any], index: int, *,
         if value is not None and not isinstance(value, str):
             raise PlanHashError("operation.subfolder 必须是字符串或 null")
         out["subfolder"] = normalize_text(value) if value is not None else None
+    # 可选：完全重复改放「重复文件」。旧操作没有这个字段，投影保持不变。
+    if "duplicate" in operation:
+        if operation["duplicate"] is not True:
+            raise PlanHashError("operation.duplicate 只能是 true")
+        out["duplicate"] = True
     return out
 
 

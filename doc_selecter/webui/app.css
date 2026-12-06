@@ -268,3 +268,13 @@ pre{white-space:pre-wrap;overflow-wrap:anywhere;font:12px/1.6 -apple-system,Blin
 .last b{color:var(--ink);font-weight:600}.last .sp{margin-left:auto;display:flex;gap:6px}
 .last.warn{background:var(--warn-soft);color:var(--warn)}.last.warn b{color:var(--warn)}
 .cat.home-cat{cursor:default}.cat.home-cat:hover{background:none}
+
+/* 2026-12-06：预览页回首页、完全重复放进「重复文件」 */
+.homenav{display:inline-flex;align-items:center;gap:10px}.homenav.hidden{display:none}
+.homebtn{display:inline-flex;align-items:center;gap:2px;border:0;background:transparent;color:var(--accent);font:inherit;font-size:13px;padding:5px 8px 5px 4px;margin-left:-6px;border-radius:7px;cursor:pointer}
+.homebtn:hover{background:var(--hover)}.homebtn:focus-visible{outline:2px solid var(--accent);outline-offset:-2px}
+.homebtn svg{width:14px;height:14px}
+.vsep{width:.5px;height:18px;background:var(--line)}
+.dot.dupk{border-radius:2px}
+.st.dup{color:var(--warn)}
+.classify-preview .st.dup{grid-column:2/-1;font-size:11.5px}
